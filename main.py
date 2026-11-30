@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import sys
 import time
 import traceback
@@ -19,6 +20,24 @@ BASE_DIR = Path(__file__).resolve().parent
 os.chdir(BASE_DIR)
 
 app = FastAPI(title="PCOM-01 Vulnerability Forecasting API")
+
+
+class _NormalizePathMiddleware:
+    """Collapses duplicate/trailing slashes (e.g. //predict -> /predict) before routing."""
+
+    def __init__(self, asgi_app):
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and "path" in scope:
+            norm = re.sub(r"/+", "/", scope["path"])
+            if norm != "/" and norm.endswith("/"):
+                norm = norm[:-1]
+            scope["path"] = norm
+        await self.asgi_app(scope, receive, send)
+
+
+app.add_middleware(_NormalizePathMiddleware)
 
 # Pre-load champion ensemble into memory at startup
 print("[STARTUP] Pre-loading Champion Poisson Ensemble into memory...", flush=True)
@@ -103,15 +122,17 @@ def start_prediction(download_url: str, upload_url: str):
         # 1. Download test CSV from Compy (with transient retry and UTF-8 BOM decoding)
         res = None
         last_err = None
-        for attempt in range(3):
+        retry_delays = (0.5, 1.0, 2.0, 3.0, 0.0)
+        for attempt, delay in enumerate(retry_delays, start=1):
             try:
                 res = requests.get(download_url, timeout=30)
                 res.raise_for_status()
                 break
             except Exception as dl_err:
                 last_err = dl_err
-                print(f"[{ts_str}] Download attempt {attempt + 1}/3 failed: {dl_err}", flush=True)
-                time.sleep(1.0)
+                print(f"[{ts_str}] Download attempt {attempt}/{len(retry_delays)} failed: {dl_err}", flush=True)
+                if delay > 0:
+                    time.sleep(delay)
         if res is None:
             raise last_err or RuntimeError("Download failed")
 
@@ -165,7 +186,7 @@ def start_prediction(download_url: str, upload_url: str):
 
         upload_res = None
         last_up_err = None
-        for attempt in range(3):
+        for attempt, delay in enumerate(retry_delays, start=1):
             try:
                 files = {"predictions": ("prediction.csv", csv_payload, "text/csv")}
                 upload_res = requests.post(upload_url, files=files, timeout=30)
@@ -173,8 +194,9 @@ def start_prediction(download_url: str, upload_url: str):
                 break
             except Exception as up_err:
                 last_up_err = up_err
-                print(f"[{ts_str}] Upload attempt {attempt + 1}/3 failed: {up_err}", flush=True)
-                time.sleep(1.0)
+                print(f"[{ts_str}] Upload attempt {attempt}/{len(retry_delays)} failed: {up_err}", flush=True)
+                if delay > 0:
+                    time.sleep(delay)
         if upload_res is None:
             raise last_up_err or RuntimeError("Upload failed")
 
