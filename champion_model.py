@@ -23,6 +23,7 @@ import re
 import time
 from pathlib import Path
 from typing import Tuple, Dict, Any, Optional
+from urllib.parse import unquote
 
 import joblib
 import numpy as np
@@ -70,10 +71,10 @@ def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def package_name_from_purl(purl: str) -> str:
-    """Extracts package name from npm PURL (e.g. pkg:npm/%40scope/pkg@1.0.0 -> @scope/pkg)."""
+    """Extracts package name from npm PURL (e.g. pkg:npm/%40scope%2Fpkg@1.0.0 -> @scope/pkg)."""
     if not isinstance(purl, str):
         return "unknown"
-    purl = purl.strip().replace("%40", "@")
+    purl = unquote(purl.strip())
     if not purl.startswith("pkg:npm/"):
         return "unknown"
     val = purl[len("pkg:npm/"):]
@@ -82,15 +83,36 @@ def package_name_from_purl(purl: str) -> str:
     return val.rsplit("@", 1)[0]
 
 
-def stable_version_from_purl(purl: str) -> Tuple[str, Optional[Version]]:
-    """Parses SemVer; returns (name, Version) or (name, None) if prerelease / unparseable."""
+def _parse_stable_semver_key(raw_v: str) -> Optional[Tuple[int, int, int]]:
+    """Parses a stable SemVer string into a uniform (major, minor, patch) key, rejecting prereleases."""
+    if not isinstance(raw_v, str) or not raw_v.strip():
+        return None
+    v_str = unquote(raw_v.strip())
+    try:
+        v = Version(v_str)
+        if v.is_prerelease or v.is_devrelease:
+            return None
+        return (int(v.major), int(v.minor), int(v.patch))
+    except InvalidVersion:
+        # Fallback for valid npm SemVer strings that do not satisfy PEP 440 (e.g. +build metadata)
+        clean = v_str.lstrip("vV").split("+", 1)[0]
+        if "-" in clean:
+            return None  # prerelease
+        m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", clean)
+        if m:
+            return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        return None
+
+
+def stable_version_from_purl(purl: str) -> Tuple[str, Optional[Tuple[int, int, int]]]:
+    """Parses SemVer from PURL; returns (name, (major, minor, patch)) or (name, None) if prerelease."""
     try:
         name = package_name_from_purl(purl)
-        raw_v = purl.strip().rsplit("@", 1)[1]
-        v = Version(raw_v)
-        if v.is_prerelease or v.is_devrelease:
+        val = str(purl).strip()
+        if "@" not in val:
             return name, None
-        return name, v
+        raw_v = val.rsplit("@", 1)[1]
+        return name, _parse_stable_semver_key(raw_v)
     except Exception:
         return package_name_from_purl(purl), None
 
@@ -132,22 +154,48 @@ def prepare_single_package_row(df: pd.DataFrame, cutoff_date: str = "2026-07-01"
     df = normalize_columns(df)
     cutoff = pd.Timestamp(cutoff_date, tz="UTC")
 
-    if "purl" not in df.columns or not df["purl"].notna().any():
-        return newest_row_without_purl(df, cutoff=cutoff)
+    if df.empty:
+        return pd.DataFrame([{}])
 
-    parsed = df["purl"].apply(stable_version_from_purl)
-    df["_pkg"] = parsed.apply(lambda x: x[0])
-    df["_ver"] = parsed.apply(lambda x: x[1])
+    # Preserve package-wide historical GHSA maximum across all version rows
+    # (identical when package-level; prevents signal loss if per-version counts are 0 on patched versions)
+    hist_ghsa_cols = [c for c in df.columns if "ghsa" in str(c).lower() and not str(c).lower().startswith("target")]
+    pkg_hist_max = {}
+    if hist_ghsa_cols:
+        max_series = df[hist_ghsa_cols].apply(pd.to_numeric, errors="coerce").max(axis=0)
+        pkg_hist_max = {c: float(v) for c, v in max_series.items() if pd.notna(v)}
 
-    valid = df[df["_ver"].notna()].copy()
-    if valid.empty:
-        # If no valid stable SemVer, use timestamp fallback
-        return newest_row_without_purl(df, cutoff=cutoff)
+    selected_df: Optional[pd.DataFrame] = None
+    if "purl" in df.columns and df["purl"].notna().any():
+        parsed = df["purl"].apply(stable_version_from_purl)
+        df["_pkg"] = parsed.apply(lambda x: x[0])
+        df["_ver"] = parsed.apply(lambda x: x[1])
 
-    latest_idx = max(valid.index, key=lambda idx: valid.loc[idx, "_ver"])
-    row = valid.loc[latest_idx].drop(labels=["_pkg", "_ver"]).to_dict()
-    row["package_name"] = valid.loc[latest_idx, "_pkg"]
-    return add_date_features(pd.DataFrame([row]), cutoff=cutoff)
+        valid = df[df["_ver"].notna()].copy()
+        if not valid.empty:
+            latest_idx = max(valid.index, key=lambda idx: valid.loc[idx, "_ver"])
+            row = valid.loc[latest_idx].drop(labels=["_pkg", "_ver"]).to_dict()
+            row["package_name"] = valid.loc[latest_idx, "_pkg"]
+            selected_df = add_date_features(pd.DataFrame([row]), cutoff=cutoff)
+    elif "version" in df.columns and df["version"].notna().any():
+        df["_ver"] = df["version"].astype(str).apply(_parse_stable_semver_key)
+        valid = df[df["_ver"].notna()].copy()
+        if not valid.empty:
+            latest_idx = max(valid.index, key=lambda idx: valid.loc[idx, "_ver"])
+            row = valid.loc[latest_idx].drop(labels=["_ver"]).to_dict()
+            if "package_name" not in row:
+                row["package_name"] = "unknown"
+            selected_df = add_date_features(pd.DataFrame([row]), cutoff=cutoff)
+
+    if selected_df is None:
+        selected_df = newest_row_without_purl(df, cutoff=cutoff)
+
+    for col, max_val in pkg_hist_max.items():
+        cur_val = pd.to_numeric(selected_df[col].iloc[0], errors="coerce") if col in selected_df.columns else np.nan
+        if pd.isna(cur_val) or max_val > cur_val:
+            selected_df[col] = max_val
+
+    return selected_df
 
 
 class ChampionForecaster:

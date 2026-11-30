@@ -100,14 +100,26 @@ def start_prediction(download_url: str, upload_url: str):
     raw_saved_path = None
 
     try:
-        # 1. Download test CSV from Compy
-        res = requests.get(download_url, timeout=30)
-        res.raise_for_status()
-        raw_csv_text = res.text
+        # 1. Download test CSV from Compy (with transient retry and UTF-8 BOM decoding)
+        res = None
+        last_err = None
+        for attempt in range(3):
+            try:
+                res = requests.get(download_url, timeout=30)
+                res.raise_for_status()
+                break
+            except Exception as dl_err:
+                last_err = dl_err
+                print(f"[{ts_str}] Download attempt {attempt + 1}/3 failed: {dl_err}", flush=True)
+                time.sleep(1.0)
+        if res is None:
+            raise last_err or RuntimeError("Download failed")
+
+        raw_csv_text = res.content.decode("utf-8-sig", errors="replace")
 
         # 2. Capture raw input CSV to disk (safe try/except block)
+        capture_dir = BASE_DIR / "captured_inputs" / "round_3"
         try:
-            capture_dir = BASE_DIR / "captured_inputs" / "round_3"
             capture_dir.mkdir(parents=True, exist_ok=True)
             raw_saved_path = capture_dir / f"round3_input_{ts_str}.csv"
             with open(raw_saved_path, "w", encoding="utf-8") as f:
@@ -116,8 +128,10 @@ def start_prediction(download_url: str, upload_url: str):
         except Exception as save_err:
             print(f"[{ts_str}] Warning: Could not save input capture to disk: {save_err}", flush=True)
 
-        # 3. Parse input CSV
+        # 3. Parse input CSV (comma-separated default, auto-delimiter fallback if 1 col)
         input_data = pd.read_csv(io.StringIO(raw_csv_text), sep=",", decimal=".")
+        if input_data.shape[1] == 1:
+            input_data = pd.read_csv(io.StringIO(raw_csv_text), sep=None, engine="python")
         cutoff_str = _infer_cutoff_date(input_data)
         print(f"[{ts_str}] Input data shape: {input_data.shape} | Inferred cutoff: {cutoff_str}", flush=True)
 
@@ -133,18 +147,37 @@ def start_prediction(download_url: str, upload_url: str):
         # 5. Capture prediction output to disk
         try:
             pred_saved_path = capture_dir / f"round3_pred_{ts_str}.csv"
-            prediction_data.to_csv(pred_saved_path, index=False)
+            prediction_data.to_csv(pred_saved_path, index=False, float_format="%.6f")
         except Exception:
             pass
 
-        # 6. Upload 1-row CSV to Compy
+        # 6. Upload 1-row CSV to Compy (plain decimal floats, retry on transient error)
         output_buffer = io.StringIO()
-        prediction_data.to_csv(output_buffer, sep=",", decimal=".", header=True, index=False)
-        output_buffer.seek(0)
+        prediction_data.to_csv(
+            output_buffer,
+            sep=",",
+            decimal=".",
+            header=True,
+            index=False,
+            float_format="%.6f",
+        )
+        csv_payload = output_buffer.getvalue()
 
-        files = {"predictions": ("prediction.csv", output_buffer.getvalue(), "text/csv")}
-        upload_res = requests.post(upload_url, files=files, timeout=30)
-        upload_res.raise_for_status()
+        upload_res = None
+        last_up_err = None
+        for attempt in range(3):
+            try:
+                files = {"predictions": ("prediction.csv", csv_payload, "text/csv")}
+                upload_res = requests.post(upload_url, files=files, timeout=30)
+                upload_res.raise_for_status()
+                break
+            except Exception as up_err:
+                last_up_err = up_err
+                print(f"[{ts_str}] Upload attempt {attempt + 1}/3 failed: {up_err}", flush=True)
+                time.sleep(1.0)
+        if upload_res is None:
+            raise last_up_err or RuntimeError("Upload failed")
+
         print(f"[{ts_str}] [SUCCESS] Compy Upload Result: {upload_res.status_code} - {upload_res.text}", flush=True)
 
     except Exception as e:
@@ -156,8 +189,7 @@ def start_prediction(download_url: str, upload_url: str):
         try:
             fallback_df = pd.DataFrame([{col: 0.0 for col in TARGET_COLS}], columns=TARGET_COLS)
             buf = io.StringIO()
-            fallback_df.to_csv(buf, sep=",", decimal=".", header=True, index=False)
-            buf.seek(0)
+            fallback_df.to_csv(buf, sep=",", decimal=".", header=True, index=False, float_format="%.6f")
             files = {"predictions": ("prediction.csv", buf.getvalue(), "text/csv")}
             fb_res = requests.post(upload_url, files=files, timeout=15)
             print(f"[{ts_str}] Fallback zero-prediction uploaded: {fb_res.status_code}", flush=True)
@@ -177,8 +209,7 @@ async def prediction(payload: EvaluationBody, background_tasks: BackgroundTasks)
 
 @app.get("/health", status_code=200)
 async def health():
-    models_ready = forecaster is not None and forecaster.bundle is not None
-    return {"health": "up", "models_ready": models_ready}
+    return {"health": "up"}
 
 
 if __name__ == "__main__":
