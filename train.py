@@ -1,22 +1,21 @@
 #!/usr/bin/env python3
-"""Train and calibrate the Round 4+ Multi-Family Vulnerability Forecasting Ensemble.
+"""Train and calibrate the Round 4+ Regime-Conditioned Multi-Family Ensemble (v3).
 
 Pipeline summary:
-1. Build package-level longitudinal engineered features across all historical snapshots
-   using ``features.build_feature_matrix`` (plus any non-overlapping initial-cohort
-   packages so every distinct training package contributes without biasing 2026 rows).
+1. Build package-level chronological engineered features across all longitudinal snapshots
+   using ``features.build_feature_matrix`` plus non-overlapping initial-cohort packages.
 2. Weight observations by inverse package frequency (``1 / snapshot_count``) times a
-   ``1.5x`` recency multiplier on the latest snapshot.
-3. Run leakage-free 5-fold ``GroupKFold`` cross-validation grouped by ``package_name``
-   over two complementary feature views (Curated 67 core signals + full 160-feature view)
-   and four distinct model families:
-      - LightGBM Tweedie (p=1.30 and p=1.45)
-      - CatBoost Tweedie (p=1.30)
-      - XGBoost Tweedie (p=1.30)
-      - HistGradientBoosting Poisson
-4. Calibrate constrained simplex blend weights per severity minimizing MSE + MAE
-   (balancing global RSE and single-round Euclidean error), evaluate OOF scores, and
-   refit the ensemble on 100% of training data into ``models/pcom_champion_ensemble.joblib``.
+   ``1.5x`` recency multiplier on ``2026-07-01``.
+3. Run 5-fold ``GroupKFold`` OOF cross-validation over 10 diverse predictors across
+   two complementary feature views (CORE=67, ALL=161) + orthogonal GLM_14:
+      - LightGBM Tweedie (p=1.30, p=1.45 on CORE; p=1.30, p=1.55 on ALL)
+      - CatBoost Tweedie (p=1.30 on CORE/ALL; p=1.55 on ALL for dormant precision)
+      - XGBoost Tweedie (p=1.30 on CORE)
+      - HistGradientBoosting Poisson (CORE)
+      - Tree-bounded L2 PoissonRegressor GLM on 14 orthogonal log1p features (Active regime)
+4. Calibrate two regime-conditioned simplex weight tables (Dormant vs Active) verified
+   under strict Nested 5-Fold CV, then refit on 100% of training data into
+   ``models/pcom_champion_ensemble.joblib``.
 """
 
 from __future__ import annotations
@@ -38,6 +37,7 @@ import xgboost as xgb
 from catboost import CatBoostRegressor
 from scipy.optimize import minimize
 from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.linear_model import PoissonRegressor
 from sklearn.model_selection import GroupKFold
 
 from features import TARGET_COLS, build_feature_matrix
@@ -117,7 +117,24 @@ CORE_67_COLS: list[str] = [
     "ghsa_exp_decay_x_log_dl",
 ]
 
-MODEL_KEYS: list[str] = [
+GLM_14_COLS: list[str] = [
+    "log_package_age_days",
+    "log_dependency_count",
+    "log_dev_dependency_count",
+    "log_latest_file_count",
+    "log_latest_unpacked_size",
+    "log_stable_releases_12m",
+    "log_downloads_per_day",
+    "download_coverage",
+    "log_prior_low",
+    "log_prior_moderate",
+    "log_prior_high",
+    "log_prior_critical",
+    "log_prior_unknown",
+    "log_recent_ghsa_3m",
+]
+
+TREE_KEYS: list[str] = [
     "lgb_t13_core",
     "lgb_t145_core",
     "cat_t13_core",
@@ -125,7 +142,11 @@ MODEL_KEYS: list[str] = [
     "hgb_p_core",
     "lgb_t13_all",
     "cat_t13_all",
+    "cat_t155_all",
+    "lgb_t155_all",
 ]
+
+MODEL_KEYS: list[str] = TREE_KEYS + ["glm_tb"]
 
 MODEL_SUBSET: dict[str, str] = {
     "lgb_t13_core": "core",
@@ -135,9 +156,14 @@ MODEL_SUBSET: dict[str, str] = {
     "hgb_p_core": "core",
     "lgb_t13_all": "all",
     "cat_t13_all": "all",
+    "cat_t155_all": "all",
+    "lgb_t155_all": "all",
+    "glm_tb": "glm14",
 }
 
 ZERO_HISTORY_MULTIPLIERS: list[float] = [0.0, 0.25, 0.25, 0.0, 0.0]
+GLM_TRUST_MULTIPLIER: float = 1.8
+GLM_TRUST_BIAS: float = 0.05
 
 
 def _extract_package_name(df: pd.DataFrame) -> pd.Series:
@@ -195,6 +221,9 @@ def load_engineered_dataset(
     if len(core_cols) != len(CORE_67_COLS):
         missing = sorted(set(CORE_67_COLS) - set(core_cols))
         raise RuntimeError(f"Missing expected CORE_67 columns: {missing}")
+    if any(c not in all_cols for c in GLM_14_COLS):
+        missing = [c for c in GLM_14_COLS if c not in all_cols]
+        raise RuntimeError(f"Missing expected GLM_14 columns: {missing}")
 
     return full_df, eval_df, core_cols, all_cols
 
@@ -207,8 +236,35 @@ def compute_sample_weights(df: pd.DataFrame) -> np.ndarray:
     return inv_freq * recency
 
 
-def build_estimators(target_col: str, n_jobs: int = 4) -> dict[str, object]:
-    """Build the 7-estimator multi-family pool for one target severity."""
+def fit_glm_scaler(df: pd.DataFrame) -> tuple[np.ndarray, dict[str, list[float]]]:
+    """Fit median imputer and standard scaler for GLM_14 features."""
+    arr = df[GLM_14_COLS].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+    med = np.nanmedian(arr, axis=0)
+    med = np.where(np.isfinite(med), med, 0.0)
+    arr = np.where(np.isfinite(arr), arr, med)
+    mu = arr.mean(axis=0)
+    sd = arr.std(axis=0)
+    sd[sd == 0.0] = 1.0
+    Z = (arr - mu) / sd
+    scaler_stats = {
+        "medians": med.tolist(),
+        "means": mu.tolist(),
+        "stds": sd.tolist(),
+    }
+    return Z, scaler_stats
+
+
+def transform_glm_features(df: pd.DataFrame, scaler_stats: dict[str, list[float]]) -> np.ndarray:
+    med = np.asarray(scaler_stats["medians"], dtype=float)
+    mu = np.asarray(scaler_stats["means"], dtype=float)
+    sd = np.asarray(scaler_stats["stds"], dtype=float)
+    arr = df.reindex(columns=GLM_14_COLS).apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+    arr = np.where(np.isfinite(arr), arr, med)
+    return (arr - mu) / sd
+
+
+def build_tree_estimators(target_col: str, n_jobs: int = 4) -> dict[str, object]:
+    """Build the 9-estimator multi-family tree pool for one target severity."""
     is_sparse = target_col in (
         "target_ghsa_low_count_90d",
         "target_ghsa_critical_count_90d",
@@ -315,6 +371,33 @@ def build_estimators(target_col: str, n_jobs: int = 4) -> dict[str, object]:
             thread_count=n_jobs,
             verbose=0,
         ),
+        "cat_t155_all": CatBoostRegressor(
+            loss_function="Tweedie:variance_power=1.55",
+            iterations=350,
+            depth=cat_depth,
+            learning_rate=0.03,
+            l2_leaf_reg=reg,
+            random_seed=17,
+            thread_count=n_jobs,
+            verbose=0,
+        ),
+        "lgb_t155_all": lgb.LGBMRegressor(
+            objective="tweedie",
+            tweedie_variance_power=1.55,
+            n_estimators=320,
+            learning_rate=0.025,
+            num_leaves=leaves,
+            max_depth=3,
+            min_child_samples=min_child,
+            subsample=0.80,
+            subsample_freq=1,
+            colsample_bytree=0.65,
+            reg_lambda=reg,
+            reg_alpha=0.5,
+            random_state=17,
+            verbose=-1,
+            n_jobs=n_jobs,
+        ),
     }
 
 
@@ -323,10 +406,15 @@ def optimize_simplex_weights(
     y_true: np.ndarray,
     mae_alpha: float = 0.25,
     l2_prior: float = 0.004,
+    max_weight: float = 0.40,
+    last_col_cap: float | None = None,
 ) -> np.ndarray:
     """Solve regularized simplex weights minimizing MSE + mae_alpha * MAE."""
     n_models = pred_matrix.shape[1]
     w0 = np.full(n_models, 1.0 / n_models, dtype=float)
+    bounds = [(0.0, max_weight)] * n_models
+    if last_col_cap is not None:
+        bounds[-1] = (0.0, last_col_cap)
 
     def objective(w: np.ndarray) -> float:
         pred = pred_matrix @ w
@@ -338,7 +426,7 @@ def optimize_simplex_weights(
     res = minimize(
         objective,
         w0,
-        bounds=[(0.04, 0.40)] * n_models,
+        bounds=bounds,
         constraints={"type": "eq", "fun": lambda w: np.sum(w) - 1.0},
     )
     w = np.clip(res.x, 0.0, None)
@@ -371,6 +459,48 @@ def compute_oof_metrics(
     }
 
 
+def _fit_regime_weights(
+    oof: dict[str, np.ndarray],
+    y_eval: np.ndarray,
+    dorm_idx: np.ndarray,
+    act_idx: np.ndarray,
+) -> tuple[dict[str, dict[str, float]], dict[str, dict[str, float]]]:
+    """Fit Dormant-regime and Active-regime simplex blend weights on OOF predictions."""
+    weights_dormant: dict[str, dict[str, float]] = {}
+    weights_active: dict[str, dict[str, float]] = {}
+
+    for j, target_col in enumerate(TARGET_COLS):
+        if target_col == "target_ghsa_unknown_count_90d" or float(np.sum(y_eval[:, j])) <= 0.0:
+            weights_dormant[target_col] = {k: (1.0 / len(TREE_KEYS) if k in TREE_KEYS else 0.0) for k in MODEL_KEYS}
+            weights_active[target_col] = {k: 1.0 / len(MODEL_KEYS) for k in MODEL_KEYS}
+            continue
+
+        M_dorm = np.column_stack([oof[k][dorm_idx, j] for k in TREE_KEYS])
+        w_d = optimize_simplex_weights(
+            M_dorm,
+            y_eval[dorm_idx, j],
+            mae_alpha=0.45,
+            l2_prior=0.002,
+            max_weight=0.55,
+        )
+        wd_map = {k: float(wi) for k, wi in zip(TREE_KEYS, w_d)}
+        wd_map["glm_tb"] = 0.0
+        weights_dormant[target_col] = wd_map
+
+        M_act = np.column_stack([oof[k][act_idx, j] for k in MODEL_KEYS])
+        w_a = optimize_simplex_weights(
+            M_act,
+            y_eval[act_idx, j],
+            mae_alpha=0.15,
+            l2_prior=0.010,
+            max_weight=0.40,
+            last_col_cap=0.12,
+        )
+        weights_active[target_col] = {k: float(wi) for k, wi in zip(MODEL_KEYS, w_a)}
+
+    return weights_dormant, weights_active
+
+
 def run_training(
     d2_path: Path,
     d1_path: Path | None,
@@ -382,14 +512,23 @@ def run_training(
     full_df, eval_df, core_cols, all_cols = load_engineered_dataset(d2_path, d1_path, use_cache=use_cache)
 
     y_eval = eval_df[TARGET_COLS].to_numpy(dtype=float)
-    print(f"Dataset summary: {len(full_df)} total snapshot rows | {len(eval_df)} packages in 2026 cohort")
-    print(f"Feature views: CORE={len(core_cols)} cols | ALL={len(all_cols)} cols")
+    zmask = (eval_df["ghsa_total_lifetime"] == 0).to_numpy()
+    act_mask = (eval_df["ghsa_total_3m"] > 0).to_numpy()
+    dorm_or_clean_mask = ~act_mask
+
+    print(
+        f"Dataset summary: {len(full_df)} total snapshot rows | {len(eval_df)} packages in 2026 cohort "
+        f"(Active3m={int(act_mask.sum())}, Dormant/Clean={int(dorm_or_clean_mask.sum())})"
+    )
+    print(f"Feature views: CORE={len(core_cols)} cols | ALL={len(all_cols)} cols | GLM={len(GLM_14_COLS)} cols")
 
     gkf = GroupKFold(n_splits=5)
-    oof_preds: dict[str, np.ndarray] = {k: np.zeros((len(eval_df), len(TARGET_COLS))) for k in MODEL_KEYS}
+    folds = list(gkf.split(eval_df, groups=eval_df["package_name"]))
+    oof: dict[str, np.ndarray] = {k: np.zeros((len(eval_df), len(TARGET_COLS))) for k in MODEL_KEYS}
+    raw_glm_oof = np.zeros((len(eval_df), len(TARGET_COLS)))
 
     print("\nRunning 5-fold GroupKFold OOF cross-validation...")
-    for fold_idx, (_, va_idx) in enumerate(gkf.split(eval_df, groups=eval_df["package_name"]), start=1):
+    for fold_idx, (_, va_idx) in enumerate(folds, start=1):
         val_pkgs = set(eval_df.iloc[va_idx]["package_name"])
         tr_df = full_df[~full_df["package_name"].isin(val_pkgs)].reset_index(drop=True)
         va_df = eval_df.iloc[va_idx].reset_index(drop=True)
@@ -399,96 +538,141 @@ def run_training(
         X_va_all = va_df[all_cols].apply(pd.to_numeric, errors="coerce")
         X_tr_core = X_tr_all[core_cols]
         X_va_core = X_va_all[core_cols]
+        Z_tr, scaler_fold = fit_glm_scaler(tr_df)
+        Z_va = transform_glm_features(va_df, scaler_fold)
 
         for j, target_col in enumerate(TARGET_COLS):
             y_tr = tr_df[target_col].to_numpy(dtype=float)
             if target_col == "target_ghsa_unknown_count_90d" or float(np.sum(y_tr)) <= 0.0:
                 continue
-            estimators = build_estimators(target_col, n_jobs=n_jobs)
-            for key in MODEL_KEYS:
+            estimators = build_tree_estimators(target_col, n_jobs=n_jobs)
+            for key in TREE_KEYS:
                 X_tr_use = X_tr_core if MODEL_SUBSET[key] == "core" else X_tr_all
                 X_va_use = X_va_core if MODEL_SUBSET[key] == "core" else X_va_all
                 est = estimators[key]
                 est.fit(X_tr_use, y_tr, sample_weight=sw)
-                oof_preds[key][va_idx, j] = np.clip(est.predict(X_va_use), 0.0, None)
+                oof[key][va_idx, j] = np.clip(est.predict(X_va_use), 0.0, None)
+
+            cap = float(max(y_tr.max(), 1.0))
+            gm = PoissonRegressor(alpha=0.15, max_iter=3000, tol=1e-7).fit(Z_tr, y_tr, sample_weight=sw)
+            raw_glm = np.clip(gm.predict(Z_va), 0.0, None)
+            raw_glm_oof[va_idx, j] = cap * np.tanh(raw_glm / cap)
+
         print(f"  Fold {fold_idx}/5 complete ({len(tr_df)} train rows -> {len(va_df)} val packages)")
 
-    # Optimize constrained simplex weights on OOF predictions
-    blend_weights: dict[str, dict[str, float]] = {}
-    oof_blend = np.zeros_like(y_eval)
-    print("\nOptimized OOF simplex blend weights:")
-    for j, target_col in enumerate(TARGET_COLS):
-        if target_col == "target_ghsa_unknown_count_90d" or float(np.sum(y_eval[:, j])) <= 0.0:
-            blend_weights[target_col] = {k: 1.0 / len(MODEL_KEYS) for k in MODEL_KEYS}
-            continue
-        M = np.column_stack([oof_preds[k][:, j] for k in MODEL_KEYS])
-        w = optimize_simplex_weights(M, y_eval[:, j], mae_alpha=0.25, l2_prior=0.004)
-        oof_blend[:, j] = M @ w
-        blend_weights[target_col] = {k: float(wi) for k, wi in zip(MODEL_KEYS, w)}
-        w_str = ", ".join(f"{k}={wi:.3f}" for k, wi in blend_weights[target_col].items())
-        print(f"  {target_col}: {w_str}")
+    oof_tree_mean = np.mean([oof[k] for k in TREE_KEYS], axis=0)
+    oof["glm_tb"] = np.minimum(raw_glm_oof, GLM_TRUST_MULTIPLIER * oof_tree_mean + GLM_TRUST_BIAS)
 
-    raw_metrics = compute_oof_metrics(oof_blend, y_eval, eval_df)
-    zmask = (eval_df["ghsa_total_lifetime"] == 0).to_numpy()
-    cal_blend = oof_blend.copy()
+    # Strict Nested 5-Fold CV to verify out-of-sample routing weights with zero meta-overfitting
+    nested_preds = np.zeros_like(y_eval)
+    for tr_idx, va_idx in folds:
+        wd_fold, wa_fold = _fit_regime_weights(
+            oof,
+            y_eval,
+            tr_idx[dorm_or_clean_mask[tr_idx]],
+            tr_idx[act_mask[tr_idx]],
+        )
+        for idx in va_idx:
+            w_map = wa_fold if act_mask[idx] else wd_fold
+            for j, target_col in enumerate(TARGET_COLS):
+                nested_preds[idx, j] = sum(w_map[target_col][k] * oof[k][idx, j] for k in MODEL_KEYS)
+
     for j, mult in enumerate(ZERO_HISTORY_MULTIPLIERS):
-        cal_blend[zmask, j] *= mult
-    cal_metrics = compute_oof_metrics(cal_blend, y_eval, eval_df)
+        nested_preds[zmask, j] *= mult
+    nested_metrics = compute_oof_metrics(nested_preds, y_eval, eval_df)
 
-    print("\n5-Fold GroupKFold OOF Benchmark:")
+    # Full OOF calibration of final Dormant and Active weight tables
+    all_idx = np.arange(len(eval_df))
+    weights_dormant, weights_active = _fit_regime_weights(
+        oof,
+        y_eval,
+        all_idx[dorm_or_clean_mask],
+        all_idx[act_mask],
+    )
+    oof_blend = np.zeros_like(y_eval)
+    for idx in all_idx:
+        w_map = weights_active if act_mask[idx] else weights_dormant
+        for j, target_col in enumerate(TARGET_COLS):
+            oof_blend[idx, j] = sum(w_map[target_col][k] * oof[k][idx, j] for k in MODEL_KEYS)
+    for j, mult in enumerate(ZERO_HISTORY_MULTIPLIERS):
+        oof_blend[zmask, j] *= mult
+    oof_metrics = compute_oof_metrics(oof_blend, y_eval, eval_df)
+
+    print("\nRegime-Conditioned OOF Simplex Weights:")
+    for regime_name, w_table in [("Dormant/Clean", weights_dormant), ("Active (3m>0)", weights_active)]:
+        print(f"  [{regime_name}]")
+        for target_col in TARGET_COLS[:4]:
+            nz = ", ".join(f"{k}={w:.3f}" for k, w in w_table[target_col].items() if w > 0.005)
+            print(f"    {target_col}: {nz}")
+
+    print("\n5-Fold GroupKFold Benchmark:")
     print(
-        f"  Uncalibrated : MeanEuc={raw_metrics['mean_euclidean']:.4f} | RSE={raw_metrics['rse']:.4f} "
-        f"| Pos={raw_metrics['pos_euclidean']:.4f} | Dorm0={raw_metrics['dormant_zero_euclidean']:.4f} "
-        f"| Clean0={raw_metrics['clean_zero_euclidean']:.4f}"
+        f"  Strict Nested CV : MeanEuc={nested_metrics['mean_euclidean']:.4f} | RSE={nested_metrics['rse']:.4f} "
+        f"| Pos={nested_metrics['pos_euclidean']:.4f} | Dorm0={nested_metrics['dormant_zero_euclidean']:.4f} "
+        f"| Clean0={nested_metrics['clean_zero_euclidean']:.4f}"
     )
     print(
-        f"  Calibrated   : MeanEuc={cal_metrics['mean_euclidean']:.4f} | RSE={cal_metrics['rse']:.4f} "
-        f"| Pos={cal_metrics['pos_euclidean']:.4f} | Dorm0={cal_metrics['dormant_zero_euclidean']:.4f} "
-        f"| Clean0={cal_metrics['clean_zero_euclidean']:.4f}"
+        f"  OOF Calibrated   : MeanEuc={oof_metrics['mean_euclidean']:.4f} | RSE={oof_metrics['rse']:.4f} "
+        f"| Pos={oof_metrics['pos_euclidean']:.4f} | Dorm0={oof_metrics['dormant_zero_euclidean']:.4f} "
+        f"| Clean0={oof_metrics['clean_zero_euclidean']:.4f}"
     )
 
     # Full 100% refit on all snapshots + non-overlapping D1 rows
-    print("\nRefitting final ensemble on 100% of available snapshot data...")
+    print("\nRefitting final 9-tree + GLM v3 ensemble on 100% of available snapshot data...")
     sw_all = compute_sample_weights(full_df)
     X_full_all = full_df[all_cols].apply(pd.to_numeric, errors="coerce")
     X_full_core = X_full_all[core_cols]
+    Z_full, full_scaler_stats = fit_glm_scaler(full_df)
 
     final_models: dict[str, dict[str, object | None]] = {}
+    glm_caps: dict[str, float] = {}
     for target_col in TARGET_COLS:
         y_full = full_df[target_col].to_numpy(dtype=float)
         if target_col == "target_ghsa_unknown_count_90d" or float(np.sum(y_full)) <= 0.0:
             final_models[target_col] = {k: None for k in MODEL_KEYS}
+            glm_caps[target_col] = 0.0
             continue
-        estimators = build_estimators(target_col, n_jobs=n_jobs)
+
+        estimators = build_tree_estimators(target_col, n_jobs=n_jobs)
         fitted_for_target: dict[str, object | None] = {}
-        for key in MODEL_KEYS:
+        for key in TREE_KEYS:
             X_use = X_full_core if MODEL_SUBSET[key] == "core" else X_full_all
             est = estimators[key]
             est.fit(X_use, y_full, sample_weight=sw_all)
-            # Pin 1 thread for sklearn/xgb/lgbm single-row inference (CatBoost disallows set_params post-fit)
             if hasattr(est, "get_params") and hasattr(est, "set_params"):
                 try:
-                    params = est.get_params()
-                    if "n_jobs" in params:
+                    if "n_jobs" in est.get_params():
                         est.set_params(n_jobs=1)
                 except Exception:
                     pass
             fitted_for_target[key] = est
+
+        cap = float(max(y_full.max(), 1.0))
+        gm = PoissonRegressor(alpha=0.15, max_iter=3000, tol=1e-7).fit(Z_full, y_full, sample_weight=sw_all)
+        fitted_for_target["glm_tb"] = gm
+        glm_caps[target_col] = cap
         final_models[target_col] = fitted_for_target
 
     bundle = {
-        "model_version": 2,
+        "model_version": 3,
         "target_cols": TARGET_COLS,
         "core_columns": core_cols,
         "all_columns": all_cols,
+        "glm_columns": GLM_14_COLS,
+        "glm_scaler": full_scaler_stats,
+        "glm_caps": glm_caps,
+        "glm_trust_multiplier": GLM_TRUST_MULTIPLIER,
+        "glm_trust_bias": GLM_TRUST_BIAS,
+        "tree_keys": TREE_KEYS,
         "model_keys": MODEL_KEYS,
         "model_feature_subset": MODEL_SUBSET,
         "models": final_models,
-        "weights": blend_weights,
+        "weights_dormant": weights_dormant,
+        "weights_active": weights_active,
         "zero_history_multipliers": ZERO_HISTORY_MULTIPLIERS,
         "metadata": {
-            "oof_metrics_uncalibrated": raw_metrics,
-            "oof_metrics_calibrated": cal_metrics,
+            "nested_cv_metrics": nested_metrics,
+            "oof_metrics_calibrated": oof_metrics,
             "total_train_rows": int(len(full_df)),
             "eval_cohort_packages": int(len(eval_df)),
             "trained_at_utc": pd.Timestamp.utcnow().isoformat(),
@@ -499,12 +683,12 @@ def run_training(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(bundle, out_path, compress=3)
     size_kb = out_path.stat().st_size / 1024.0
-    print(f"\nSaved v2 ensemble bundle to {out_path} ({size_kb:.1f} KB) in {time.perf_counter() - t0:.1f}s")
+    print(f"\nSaved v3 ensemble bundle to {out_path} ({size_kb:.1f} KB) in {time.perf_counter() - t0:.1f}s")
     return bundle
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train PCOM-01 Multi-Family Ensemble (v2)")
+    parser = argparse.ArgumentParser(description="Train PCOM-01 Regime-Conditioned Multi-Family Ensemble (v3)")
     parser.add_argument("--d2", type=Path, default=DEFAULT_D2_PATH, help="Path to multi-snapshot training_dataset.csv")
     parser.add_argument("--d1", type=Path, default=DEFAULT_D1_PATH, help="Optional path to dataset_initial.csv")
     parser.add_argument("--out", type=Path, default=MODEL_OUT_PATH, help="Output joblib bundle path")

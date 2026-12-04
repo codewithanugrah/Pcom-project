@@ -122,9 +122,12 @@ def transform_package_df(
     if cutoff.tzinfo is None:
         cutoff = cutoff.tz_localize("UTC")
 
-    # Safe datetime parsing
+    # Safe datetime parsing + chronological sort so release gaps and version deltas are order-invariant
     if "published_at" in df.columns:
         df["_pub_dt"] = pd.to_datetime(df["published_at"], utc=True, errors="coerce")
+        df = df.sort_values(
+            "_pub_dt", ascending=True, kind="mergesort", na_position="first"
+        ).reset_index(drop=True)
     else:
         df["_pub_dt"] = pd.NaT
 
@@ -143,7 +146,15 @@ def transform_package_df(
 
         if len(df_for_anchor) > 0 and df_for_anchor["_semver"].notna().any():
             valid_sv = df_for_anchor[df_for_anchor["_semver"].notna()]
-            latest_idx = max(valid_sv.index, key=lambda idx: valid_sv.loc[idx, "_semver"])
+            ts_min = pd.Timestamp.min.tz_localize("UTC")
+            latest_idx = max(
+                valid_sv.index,
+                key=lambda idx: (
+                    valid_sv.loc[idx, "_semver"],
+                    valid_sv.loc[idx, "_pub_dt"] if pd.notna(valid_sv.loc[idx, "_pub_dt"]) else ts_min,
+                    idx,
+                ),
+            )
         else:
             latest_idx = df["_pub_dt"].idxmax() if df["_pub_dt"].notna().any() else df.index[-1]
     else:
